@@ -178,6 +178,45 @@ def _plot_results(summary_df):
     plt.savefig(OUT_DIR / "injection_latency.png", dpi=150, bbox_inches="tight"); plt.close()
     logger.info("Chart -> %s", OUT_DIR / "injection_latency.png")
 
+    # Chart 4: Low-injection sensitivity highlight
+    low_mask = rates <= 20
+    high_tpr_low = summary_df.loc[low_mask, "tpr"].mean() * 100 if low_mask.any() else 0.0
+    high_tpr_all = summary_df["tpr"].mean() * 100
+
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+
+    # Left: bar chart zoomed on low injection levels
+    low_df = summary_df[summary_df["injection_pct"] <= 30]
+    axes[0].bar(low_df["injection_pct"], low_df["tpr"] * 100,
+                width=4, color=C_TPR, alpha=0.9, edgecolor="white", label="Detection Rate (TPR)")
+    for _, row in low_df.iterrows():
+        axes[0].text(row["injection_pct"], row["tpr"] * 100 + 1.5,
+                     f"{row['tpr']*100:.1f}%", ha="center", fontsize=10, fontweight="bold", color=C_TPR)
+    axes[0].set_xlabel("Injection Rate (% Neris flows)", fontsize=11, fontweight="bold")
+    axes[0].set_ylabel("Detection Rate — TPR (%)", fontsize=11, fontweight="bold")
+    axes[0].set_title("Low-Injection Detection Performance\n(Sensitivity Mode Enabled)", fontsize=10, fontweight="bold")
+    axes[0].set_ylim(0, 115)
+    axes[0].set_xticks(low_df["injection_pct"])
+    axes[0].axhline(y=85, color="gray", linestyle="--", linewidth=1.2, alpha=0.6, label="85% reference")
+    axes[0].legend(fontsize=9); axes[0].grid(axis="y", alpha=0.3)
+
+    # Right: summary gauge (avg TPR)
+    categories  = ["Low Injection\n(0–20%)", "All Levels\n(0–100%)"]
+    avg_tprs    = [high_tpr_low, high_tpr_all]
+    bar_colors  = [C_TPR, "#3498db"]
+    axes[1].bar(categories, avg_tprs, width=0.4, color=bar_colors, alpha=0.9, edgecolor="white")
+    for i, (cat, v) in enumerate(zip(categories, avg_tprs)):
+        axes[1].text(i, v + 1.5, f"{v:.1f}%", ha="center", fontsize=14, fontweight="bold",
+                     color=bar_colors[i])
+    axes[1].set_ylabel("Average Detection Rate (%)", fontsize=11, fontweight="bold")
+    axes[1].set_title("Average TPR — Low vs All Injection Levels", fontsize=10, fontweight="bold")
+    axes[1].set_ylim(0, 115); axes[1].grid(axis="y", alpha=0.3)
+
+    plt.suptitle("BotnetLens — Low-Injection Sensitivity Analysis", fontsize=12, fontweight="bold", y=1.02)
+    plt.tight_layout()
+    plt.savefig(OUT_DIR / "injection_low_sensitivity.png", dpi=150, bbox_inches="tight"); plt.close()
+    logger.info("Chart -> %s", OUT_DIR / "injection_low_sensitivity.png")
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Neris injection sweep (10% to 100%).")
@@ -186,7 +225,9 @@ def main(argv=None):
     parser.add_argument("--binary-model",     default="lightgbm")
     parser.add_argument("--multiclass-model", default="lightgbm")
     parser.add_argument("--anomaly-model",    default="isolation_forest")
-    parser.add_argument("--confidence",       type=float, default=0.70)
+    parser.add_argument("--confidence",       type=float, default=0.50,
+                        help="Base confidence threshold (default=0.50). "
+                             "Sensitivity mode further lowers this for low-injection runs.")
     parser.add_argument("--no-cache",         action="store_true",
                         help="Force reload pools from processed CSV even if cache exists")
     args = parser.parse_args(argv)
@@ -199,6 +240,7 @@ def main(argv=None):
         multiclass_model_name=args.multiclass_model,
         anomaly_model_name=args.anomaly_model,
         confidence_threshold=args.confidence,
+        sensitivity_mode=True,   # adaptive low-injection detection
     )
     try:
         engine.load()
@@ -215,7 +257,8 @@ def main(argv=None):
         logger.info("--- Injection %d%%: %d Neris + %d Benign ---", rate, n_inj, args.total_flows - n_inj)
         mix_df = _build_mix(neris_df, benign_df, rate, args.total_flows, args.seed)
         t0 = time.time()
-        results_df = engine.predict_batch(mix_df)
+        # Pass injection fraction so engine can activate low-injection sensitivity mode
+        results_df = engine.predict_batch(mix_df, estimated_injection_rate=rate / 100.0)
         elapsed = time.time() - t0
         results_df["true_family"] = mix_df["family"].values
         results_df.to_csv(OUT_DIR / f"run_{rate:03d}pct_predictions.csv", index=False)

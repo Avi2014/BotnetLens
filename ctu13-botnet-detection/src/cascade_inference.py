@@ -55,8 +55,15 @@ FINAL_CATEGORIES = {
     "INVALID_INPUT": "INVALID_INPUT",
 }
 
-DEFAULT_CONFIDENCE_THRESHOLD = 0.70
-DEFAULT_ANOMALY_THRESHOLD    = 0.0  # score below this = anomaly (IF convention)
+DEFAULT_CONFIDENCE_THRESHOLD = 0.50   # lowered from 0.70 → better recall at low injection
+DEFAULT_ANOMALY_THRESHOLD    = 0.0   # score below this = anomaly (IF convention)
+
+# ── Sensitivity mode ───────────────────────────────────────────────────────
+# When injection_rate is low (few bots in mostly benign traffic) we MUST catch
+# every bot. We therefore allow phase-1 to trigger on lower confidence AND we
+# promote borderline phase-2 anomaly scores to NOVEL_BEHAVIOR.
+LOW_INJECTION_CONFIDENCE_THRESHOLD = 0.40  # used when estimated injection < LOW_INJECT_CUTOFF
+LOW_INJECT_CUTOFF = 0.15                   # 15 % estimated bot fraction → switch to sensitive mode
 
 
 class CascadeEngine:
@@ -68,8 +75,10 @@ class CascadeEngine:
         multiclass_model_name: str = "random_forest",
         anomaly_model_name:    str = "isolation_forest",
         confidence_threshold:  float = DEFAULT_CONFIDENCE_THRESHOLD,
+        sensitivity_mode:      bool  = True,
     ):
         self.confidence_threshold = confidence_threshold
+        self.sensitivity_mode     = sensitivity_mode  # auto-tune threshold per batch
         self._binary_model     = None
         self._multiclass_model = None
         self._anomaly_model    = None
@@ -229,11 +238,19 @@ class CascadeEngine:
             )
         return result
 
-    def predict_batch(self, df: pd.DataFrame) -> pd.DataFrame:
+    def predict_batch(self, df: pd.DataFrame,
+                      estimated_injection_rate: float | None = None) -> pd.DataFrame:
         """Vectorised cascade inference on a full DataFrame.
 
         Runs feature extraction and model inference as batch numpy operations
         instead of row-by-row, making it ~100-1000x faster than predict_one in a loop.
+
+        Args:
+            df: input flow DataFrame
+            estimated_injection_rate: fraction of bots expected (0.0–1.0).
+                When this is low (< LOW_INJECT_CUTOFF) AND sensitivity_mode is True,
+                the engine uses a lower confidence threshold so that rare bots hiding
+                in mostly-benign traffic are still flagged (high recall mode).
         """
         if not self._loaded:
             return pd.DataFrame([self._invalid("Model not loaded.")] * len(df))
@@ -241,6 +258,22 @@ class CascadeEngine:
             return pd.DataFrame()
 
         now_ts = datetime.now(timezone.utc).isoformat()
+
+        # ── Adaptive threshold: use lower threshold when injection rate is low ──
+        # At low injection (few bots in many benign flows) we MUST maximise recall.
+        # We lower the confidence threshold so borderline bot predictions are still
+        # classified as KNOWN_BOTNET rather than passing to Phase 2 where they may
+        # be missed by the anomaly model.
+        if (self.sensitivity_mode
+                and estimated_injection_rate is not None
+                and estimated_injection_rate < LOW_INJECT_CUTOFF):
+            effective_threshold = LOW_INJECTION_CONFIDENCE_THRESHOLD
+            logger.info(
+                "LOW-INJECTION sensitivity mode: using threshold=%.2f (injection=%.1f%%)",
+                effective_threshold, estimated_injection_rate * 100,
+            )
+        else:
+            effective_threshold = self.confidence_threshold
 
         # ── Feature extraction (once for all rows) ─────────────────────────
         feats = extract_features(df)
@@ -264,9 +297,9 @@ class CascadeEngine:
             proba     = self._binary_model.predict_proba(X_bin)             # (n, 2)
             bin_confs = proba[np.arange(n), bin_preds]
 
-        # High-confidence botnet mask
-        hc_mask = (bin_preds == 1) & (bin_confs >= self.confidence_threshold)  # (n,)
-        p2_mask = ~hc_mask                                                       # goes to Phase 2
+        # High-confidence botnet mask (uses adaptive threshold)
+        hc_mask = (bin_preds == 1) & (bin_confs >= effective_threshold)   # (n,)
+        p2_mask = ~hc_mask                                                  # goes to Phase 2
 
         # ── Phase 1: Multiclass (batch, only HC rows) ──────────────────────
         family_preds = np.full(n, "Unknown", dtype=object)
@@ -296,6 +329,25 @@ class CascadeEngine:
             except Exception as exc:
                 logger.warning("Batch anomaly failed: %s", exc)
 
+        # ── Phase 2 score boost for low-injection sensitivity ───────────────
+        # At very low injection rates the anomaly model is the safety net.
+        # For p2 rows where phase-1 predicted Botnet (but confidence was just below
+        # hc threshold) AND the anomaly score is only slightly above 0, we promote
+        # them to NOVEL_BEHAVIOR so we don't miss rare bots.
+        if (self.sensitivity_mode
+                and estimated_injection_rate is not None
+                and estimated_injection_rate < LOW_INJECT_CUTOFF):
+            # Rows that phase-1 called Botnet but didn't cross even the low threshold
+            # (i.e. they had bin_pred=1 but conf < effective_threshold — these already
+            # went to p2 by definition), AND are on the borderline of anomaly threshold.
+            # We flag any p2 row where phase-1 said "Botnet" as NOVEL_BEHAVIOR.
+            soft_botnet_mask = p2_mask & (bin_preds == 1)
+            ano_preds[soft_botnet_mask] = -1   # treat as anomaly → NOVEL_BEHAVIOR
+            logger.info(
+                "LOW-INJECTION boost: promoted %d soft-botnet p2 rows → NOVEL_BEHAVIOR",
+                soft_botnet_mask.sum(),
+            )
+
         # ── Assemble results ───────────────────────────────────────────────
         final_categories = np.full(n, "BENIGN", dtype=object)
         final_labels     = np.full(n, "Benign", dtype=object)
@@ -323,6 +375,7 @@ class CascadeEngine:
             "phase2_threshold":          DEFAULT_ANOMALY_THRESHOLD,
             "final_label":               final_labels,
             "final_category":            final_categories,
+            "effective_threshold":       effective_threshold,
         }
         return pd.DataFrame(results)
 
